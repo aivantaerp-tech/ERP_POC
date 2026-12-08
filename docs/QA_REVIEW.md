@@ -1,0 +1,54 @@
+# QA / code review — day 1
+
+Scope: `backend/` (FastAPI, PostgreSQL 16 + RLS, migrations 001–005), `frontend/` (React/TS/AntD), `docker-compose.yml`.
+Reviewer changes are in application code, configs, docs and two **new** migrations:
+`db/migrations/006_qa_hardening.sql` and `db/migrations/007_gl_line_access.sql` (001–005 untouched).
+
+## Findings
+
+| # | Severity | Area | Finding | Status | File(s) |
+|---|---|---|---|---|---|
+| 1 | High | Tenant isolation / RLS | Tables without `tenant_id` (`sec.user_role`, `sec.role_privilege`, `sec.role_inheritance`, `sec.password_history`, `sec.refresh_token`, `api.key`, `api.webhook_delivery`, `imp.job_row`) had no RLS: any SQL path (or a missed join) read every tenant's password/key/refresh hashes and grants. Added policies that require the parent row to be visible (parent is tenant-scoped); resolver functions keep working (BYPASSRLS owner). | Fixed | `006_qa_hardening.sql` |
+| 2 | High | Authz / privilege escalation | API keys: a holder of `api.client.manage` could create a client running as an admin with any scopes → full admin via key. Scopes must now be a subset of the creator's own privileges (403). | Fixed | `platform/apihub/router.py` |
+| 3 | High | SSRF | Webhook `target_url` only checked `https://`; internal/metadata addresses (127.0.0.1, 169.254.169.254, 10/8, ::1, `localhost`) were reachable from the worker. Definition-time check (literal IP + DNS) and delivery-time resolve-vet-pin (Host + SNI keep the name, no redirects) against DNS rebinding. | Fixed | `core/netguard.py`, `worker.py`, `apihub/router.py` |
+| 4 | High | Tenant isolation | `POST /gl/ledgers` accepted another tenant's `coa_structure_id` / `calendar_id` (FK checks bypass RLS). Now verified under RLS (422). Same class: `PATCH /orgs/{id}` `parent_id` (+ cycle check). | Fixed | `modules/gl/router.py`, `platform/orgs/router.py` |
+| 5 | High | Ledger data access | `gl.journal_line` had no ledger-access policy (lines of ungranted ledgers readable/updatable in SQL); `gl.protect_posted_lines()` read the header under the caller's RLS, so a hidden POSTED header yielded NULL and no protection. Restrictive policy on lines + trigger runs as `erp_resolver`, fails closed. | Fixed | `007_gl_line_access.sql` |
+| 6 | Medium | Ledger data access | `GET /gl/ledgers/{id}`, `/gl/ledgers/{id}/periods`, period open/close ignored `sec.data_access`. Now `403 LEDGER_ACCESS_DENIED`. | Fixed | `modules/gl/service.py`, `router.py` |
+| 7 | Medium | GL correctness | Balance check used entered amounts only; per-line rounding of `entered × rate` can unbalance accounted (ledger-currency) amounts that feed `gl.balance`. Submit and post now also require accounted Dr = Cr. Upsert of balances (ON CONFLICT add), period check (`FOR SHARE` on `period_status` vs close's `FOR UPDATE`), header `FOR UPDATE` and sorted ccid order were verified OK. | Fixed | `modules/gl/service.py` |
+| 8 | Medium | GL integrity | A POSTED/REVERSED header could have amounts/period/ledger changed in SQL (only status and lines were guarded). Trigger makes it immutable except POSTED→REVERSED. | Fixed | `007_gl_line_access.sql` |
+| 9 | Medium | Optimistic locking | Every login updated `sec.app_user` and the touch trigger bumped `row_version` → spurious `409 STALE_ROW` for admins. `sec.app_user` now has its own trigger that ignores changes limited to `failed_logins/locked_until/last_login_at`. | Fixed | `006_qa_hardening.sql` |
+| 10 | Medium | DoS / ReDoS | User-defined DFF regex ran with `re` (catastrophic backtracking pins a worker). Now `regex` module with 50 ms timeout, pattern ≤ 500 chars on create **and** PATCH, adversarial probe at definition time. | Fixed | `platform/flex/service.py`, `router.py`, `requirements.txt` |
+| 11 | Medium | DoS / rate limiting | No rate limiting. In-process token buckets: login per IP+tenant+user and per IP, per Bearer user, per API client (`rate_limit_per_min`); `429 RATE_LIMITED` + `Retry-After`. Per replica only — Redis needed for multi-replica. | Fixed (Redis: Open) | `core/ratelimit.py`, `core/context.py`, `auth/router.py` |
+| 12 | Medium | Uploads | No zip-bomb guard on XLSX (openpyxl inflates sharedStrings in memory); request bodies were fully spooled before the size check. Added zip inspection (total/ratio/members), column cap, CSV decode / `csv.Error` → 422 instead of 500, XLSX iteration errors → 422, and an ASGI body-size limit (413 before parsing). | Fixed | `imports/service.py`, `core/middleware.py`, `main.py` |
+| 13 | Medium | Info disclosure | `GET /wf/instances/{id}` returned any instance (document snapshot incl. amounts) to any tenant user, bypassing ledger access. Now: designers, starter, assignees/actors, or users who can see the document. | Fixed | `platform/workflow/router.py` |
+| 14 | Medium | Info disclosure | `GET /imports` / `{id}` / rows showed every user's import rows (journal data of ungranted ledgers). Own jobs unless `admin.audit.view`. | Fixed | `platform/imports/router.py` |
+| 15 | Medium | Contract (frontend ↔ backend) | 8 mismatches made UI features fail (422) or show nothing: webhook `secret`, journal PATCH `ledger_id`, DFF designer `lookup_type_id` + full-form PATCH, org PATCH `code/org_type`, user PATCH `LOCKED`, inbox `unread`, task `summary`, line DFF errors (`INVALID_LINES`). Fixed on the frontend; decisions in `backend/CONTRACT_NOTES.md`. | Fixed | `frontend/src/api/*.ts`, `pages/*`, `flexValidation.ts` |
+| 16 | Medium | Proxy / IP trust | Image ran uvicorn with `--forwarded-allow-ips "*"`: any client could spoof `X-Forwarded-For` (API-key `allowed_ips`, rate limits, audit IP). Now `FORWARDED_ALLOW_IPS=127.0.0.1` default, configurable in compose. | Fixed | `backend/Dockerfile`, `docker-compose.yml` |
+| 17 | Medium | Template sandbox | Jinja `SandboxedEnvironment` is used (good) but `range()` allowed 100k per loop (nested loops pin the worker) and output was truncated only after full rendering. `range` capped at 1000, streaming render stops at 20k chars, template source ≤ 20k. | Fixed | `notifications/service.py` |
+| 18 | Low | Auth | Users of a suspended tenant kept working (access + refresh). Tenant status now checked per request and on refresh. | Fixed | `core/context.py`, `auth/router.py` |
+| 19 | Low | Auth | `api.key.last_used_at` update ran before the tenant context (would silently stop working with #1). Moved after `set_context`. | Fixed | `core/context.py` |
+| 20 | Low | CORS | `allow_credentials=True` though no cookies are used; a `*` origin would have been echoed with credentials. Credentials off, `*` refused at startup. | Fixed | `main.py`, `core/config.py` |
+| 21 | Low | Config / secrets | Production started with the dev DB password default; app containers received `POSTGRES_PASSWORD`; `backend/.env` world-readable; no root `.gitignore` for the compose `.env`. Production guard, compose blanks the superuser password for api/worker, `chmod 600`, `.gitignore`. | Fixed | `core/config.py`, `docker-compose.yml`, `.gitignore` |
+| 22 | Low | Docker | Frontend image ran nginx master as root. Switched to `nginxinc/nginx-unprivileged` (uid 101). Backend image already non-root, read-only FS, healthcheck; worker has no healthcheck (no HTTP port) — added `restart: unless-stopped`. | Fixed (worker liveness probe: Open) | `frontend/Dockerfile`, `docker-compose.yml` |
+| 23 | Low | SQL building | All SQL uses bound parameters; f-strings only interpolate code constants (table whitelist, pydantic field names, ORDER BY constants). The worker interpolated `interval '<n> seconds'` — now `make_interval(secs => :b)`. | Fixed | `worker.py` |
+| 24 | Low | Exports | CSV/XLSX trial balance already prefixes `= + - @ \t \r` text cells; `Content-Disposition` filenames now sanitized (ledger code / journal no). | Fixed | `modules/gl/router.py` |
+| 25 | Low | Worker | Queued import jobs ran with the uploader's privileges even if the user was disabled/locked meanwhile. Now refused. | Fixed | `worker.py` |
+| 26 | Low | JWT | HS256 pinned, `exp`/`iat`/`iss`/`sub`/`tid` required, `typ=access` checked, refresh tokens opaque + rotated with family reuse detection, revoked on password change/reset/disable. No `aud` claim (single-purpose secret; adding it would break the Tester's crafted-token tests). Access tokens stay valid ≤ 15 min after a password change (lock/disable are checked per request). | Open (accepted) | `core/security.py` |
+| 27 | Low | Token storage | Access token in memory, refresh token in `sessionStorage` (readable by XSS). No `dangerouslySetInnerHTML`/`innerHTML` in the app, strict CSP in nginx. HttpOnly refresh cookie would be stronger (contract change). | Open | `frontend/src/api/client.ts` |
+| 28 | Low | Authz | Read-only metadata routes need only authentication: `/flex/entities`, `/flex/fields`, KFF structures/values/CVRs, `/orgs`, `/lookups`, `/wf/definitions` (forms need them). `admin.user.manage` may assign any role (incl. SYSADMIN) — standard admin power, no separation of duties yet. | Open (accepted) | various routers |
+| 29 | Low | Workflow | `delegate` accepts any active user, even one without `wf.task.act` (task then cannot be acted on); `{"field": ...}` assignee ids are not validated against `sec.app_user`. | Open | `workflow/engine.py` |
+| 30 | Low | Error leakage | 500s never include traces; constraint/`P0001` messages from PostgreSQL are passed through (business messages, may include constraint names/values). | Open (accepted) | `core/errors.py` |
+| 31 | Info | Password reset | Admin-initiated only: random temporary password returned once, `must_change_password`, all refresh tokens revoked, audited; no self-service reset/e-mail flow yet. | Open (feature) | `admin/router.py` |
+
+## Verification
+* Backend: `pytest` green except the Tester's `xfail(strict=True)` markers for bugs fixed here (now XPASS) — the Tester should
+  drop those markers: `test_cannot_create_ledger_referencing_demo_structure`, `test_get_ungranted_ledger_by_id_is_hidden`,
+  `test_ledger_access_policy_covers_journal_lines`, `test_posted_header_amounts_immutable_in_sql`; frontend
+  `backendContract.test.tsx` "maps line-level DFF errors from INVALID_LINES" (`it.fails`). Backend contract tests that send the
+  *old* frontend payloads to the API remain xfail by design (fixed on the frontend side).
+  `test_posted_line_trigger_holds_for_ungranted_ledger` stays xfail: with #5 the hidden lines are not updatable at all
+  (UPDATE 0), so no error is raised — the test should assert 0 rows.
+* Ad-hoc checks: login limiter 429 + Retry-After, 413 on 3 MB JSON, webhooks to 127.0.0.1 / 169.254.169.254 / localhost / ::1 /
+  10.0.0.5 → 422, worker marks a private-IP delivery FAILED "blocked", `api.key` invisible without tenant, template range guard.
+* `scripts/smoke_test.py` against uvicorn on a freshly seeded DB: `SMOKE TEST PASSED`; one worker tick processed outbox/messages.
+* Frontend: `tsc --noEmit`, `npm run lint` (0 warnings), `npm run build` OK.

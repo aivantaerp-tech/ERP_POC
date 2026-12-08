@@ -1,0 +1,75 @@
+# Local stack: postgres + one-shot migrations + api + worker.
+#   cp backend/.env.example .env   (set ERP_JWT_SECRET, ERP_DB_APP_PASSWORD, POSTGRES_PASSWORD)
+#   docker compose up -d --build
+#   docker compose run --rm api python scripts/seed_demo.py
+name: erp
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+    ports: ["127.0.0.1:5432:5432"]
+
+  migrate:
+    image: postgres:16
+    depends_on: {db: {condition: service_healthy}}
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PSQL_SUPER: psql -h db -U postgres
+      ERP_DB_NAMES: erp_dev
+      ERP_DB_APP_PASSWORD: ${ERP_DB_APP_PASSWORD:?set ERP_DB_APP_PASSWORD}
+      ERP_MIGRATIONS_DIR: /migrations
+    volumes:
+      - ./backend/scripts:/scripts:ro
+      - ./db/migrations:/migrations:ro
+    entrypoint: ["bash", "/scripts/setup_db.sh"]
+    restart: "no"
+
+  api:
+    build: ./backend
+    env_file: [.env]
+    environment:
+      ERP_DATABASE_URL: postgresql+asyncpg://erp_app_login:${ERP_DB_APP_PASSWORD}@db:5432/erp_dev
+      POSTGRES_PASSWORD: ""          # superuser password is only for db/migrate; don't hand it to the app
+      # Trust X-Forwarded-* only from the reverse proxy; set to its address (e.g. the frontend container's
+      # network) when you enable the frontend service. Never "*" while port 8000 is published.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    volumes: [storage:/var/lib/erp/storage]
+    ports: ["127.0.0.1:8000:8000"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    env_file: [.env]
+    environment:
+      ERP_DATABASE_URL: postgresql+asyncpg://erp_app_login:${ERP_DB_APP_PASSWORD}@db:5432/erp_dev
+      POSTGRES_PASSWORD: ""
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    volumes: [storage:/var/lib/erp/storage]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    # the image healthcheck probes the HTTP port, which the worker does not serve
+    healthcheck: {disable: true}
+    restart: unless-stopped
+
+  # frontend:
+  #   build: ./frontend
+  #   ports: ["127.0.0.1:5173:80"]
+  #   depends_on: [api]
+
+volumes:
+  pgdata:
+  storage:
